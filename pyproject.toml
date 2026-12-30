@@ -1,0 +1,19 @@
+[project]
+name = "trashify"
+version = "0.1.0"
+description = "A safe replacement for rm that moves deleted files to a trash."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "prettytable>=3.18.0",
+]
+
+[project.scripts]
+trashify = "trashify:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["trashify.py"]
