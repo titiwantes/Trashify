@@ -17,4 +17,6 @@ trashify file.txt        # move a file to the trash
 trashify -r directory    # move a directory and its contents
 trashify -d directory    # move an empty directory
 trashify --list          # list the contents of the trash
+trashify --restore 1 3   # restore items, using the IDs from --list
+trashify --empty         # permanently delete everything in the trash
 ```
