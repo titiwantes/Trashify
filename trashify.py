@@ -1,5 +1,6 @@
 import os
 import argparse
+import json
 import shutil
 import sys
 import datetime
@@ -9,6 +10,7 @@ import prettytable
 
 
 TRASH_PATH = ".trash"
+INFO_PATH = os.path.join(TRASH_PATH, ".info")
 SCRIPT_NAME = "Trashify"
 
 
@@ -19,6 +21,28 @@ def print_error(message: str):
 def contains_trash(filepath: str) -> bool:
     target = os.path.realpath(filepath)
     return os.path.commonpath([target, os.path.realpath(TRASH_PATH)]) == target
+
+
+def save_original_path(entry: str, src: str):
+    parent = os.path.realpath(os.path.dirname(src) or os.curdir)
+    os.makedirs(INFO_PATH, exist_ok=True)
+    with open(os.path.join(INFO_PATH, entry), "w") as info_file:
+        json.dump({"path": os.path.join(parent, os.path.basename(src))}, info_file)
+
+
+def load_original_path(entry: str) -> str | None:
+    try:
+        with open(os.path.join(INFO_PATH, entry)) as info_file:
+            return json.load(info_file)["path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def delete_original_path(entry: str):
+    try:
+        os.remove(os.path.join(INFO_PATH, entry))
+    except OSError:
+        pass
 
 
 def move_to_trash(
@@ -56,11 +80,13 @@ def move_to_trash(
                     continue
 
         src = filepath.rstrip(os.sep)
-        timestamp = time.time()
-        dst = os.path.join(TRASH_PATH, f"{timestamp}-{os.path.basename(src)}")
+        entry = f"{time.time()}-{os.path.basename(src)}"
         try:
-            shutil.move(src, dst)
+            save_original_path(entry, src)
+            shutil.move(src, os.path.join(TRASH_PATH, entry))
         except OSError as error:
+            if not os.path.lexists(os.path.join(TRASH_PATH, entry)):
+                delete_original_path(entry)
             print_error(f"cannot remove '{filepath}': {error.strerror or error}")
             success = False
             continue
@@ -79,12 +105,15 @@ def get_trash_content():
     trash_content = {}
 
     for content in trash_listdir:
+        if content == os.path.basename(INFO_PATH):
+            continue
         filepath = os.path.join(TRASH_PATH, content)
         stats = os.lstat(filepath)
         is_dir = os.path.isdir(filepath) and not os.path.islink(filepath)
 
         trash_content[content] = {
             "id": None,
+            "path": load_original_path(content),
             "type": "Dir" if is_dir else "File",
             "owner": pwd.getpwuid(stats.st_uid).pw_name,
             "size": stats.st_size,
@@ -115,6 +144,7 @@ def list_trash_content():
         "Size (bytes)",
         "Owner",
         "Last Modified",
+        "Original Path",
     ]
 
     for name, data in trash_content.items():
@@ -137,14 +167,79 @@ def list_trash_content():
                 data["size"],
                 data["owner"],
                 data["st_mtime"],
+                data["path"] or "Unknown",
             ]
         )
 
     print(table)
 
 
-def clear_trash():
-    pass
+def restore_from_trash(ids: list[int], verbose: bool = False) -> bool:
+    success = True
+    entries = {data["id"]: (name, data) for name, data in get_trash_content().items()}
+
+    for entry_id in dict.fromkeys(ids):
+        if entry_id not in entries:
+            print_error(f"cannot restore '{entry_id}': No such ID in the trash")
+            success = False
+            continue
+
+        entry, data = entries[entry_id]
+        dst = data["path"] or os.path.abspath(entry.split("-", 1)[-1])
+        if os.path.lexists(dst):
+            print_error(f"cannot restore '{dst}': File exists")
+            success = False
+            continue
+
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(os.path.join(TRASH_PATH, entry), dst)
+        except OSError as error:
+            print_error(f"cannot restore '{dst}': {error.strerror or error}")
+            success = False
+            continue
+        delete_original_path(entry)
+        if verbose:
+            print(f"restored '{dst}'")
+
+    return success
+
+
+def confirm(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        print()
+        return False
+
+
+def clear_trash(force: bool = False, verbose: bool = False) -> bool:
+    entries = list(get_trash_content())
+    if not entries:
+        print("Trash is empty")
+        return True
+
+    if not force and not confirm(f"Permanently delete {len(entries)} item(s)?"):
+        print("Nothing deleted")
+        return False
+
+    success = True
+    for entry in entries:
+        path = os.path.join(TRASH_PATH, entry)
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError as error:
+            print_error(f"cannot delete '{path}': {error.strerror or error}")
+            success = False
+            continue
+        delete_original_path(entry)
+        if verbose:
+            print(f"deleted '{path}'")
+
+    return success
 
 
 def main():
@@ -166,7 +261,7 @@ def main():
         "-f",
         "--force",
         action="store_true",
-        help="Ignore nonexistent files and arguments, never prompt.",
+        help="Ignore nonexistent files, never prompt (including with --empty).",
     )
 
     parser.add_argument(
@@ -181,14 +276,40 @@ def main():
     )
 
     parser.add_argument(
+        "--restore",
+        nargs="+",
+        type=int,
+        metavar="ID",
+        help="Restore items to their original location, using the IDs from --list.",
+    )
+
+    parser.add_argument(
+        "--empty",
+        action="store_true",
+        help="Permanently delete everything in the trash, after confirmation.",
+    )
+
+    parser.add_argument(
         "files",
         nargs="*",
-        help="Files or directories to remove. Optional when using --list.",
+        help="Files or directories to remove. Not used with --list, --restore or --empty.",
     )
 
     args = parser.parse_args()
 
-    if args.list:
+    if args.empty:
+        if args.files or args.list or args.restore:
+            parser.error(f"{SCRIPT_NAME}: --empty does not accept files or other modes.")
+        success = clear_trash(force=args.force, verbose=args.verbose)
+        sys.exit(0 if success else 1)
+
+    elif args.restore:
+        if args.files or args.list:
+            parser.error(f"{SCRIPT_NAME}: --restore only accepts IDs.")
+        success = restore_from_trash(args.restore, verbose=args.verbose)
+        sys.exit(0 if success else 1)
+
+    elif args.list:
         if args.files:
             parser.error(f"{SCRIPT_NAME}: --list does not accept files.")
         list_trash_content()
