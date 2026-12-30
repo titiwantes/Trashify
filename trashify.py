@@ -1,6 +1,7 @@
 import os
 import argparse
 import shutil
+import sys
 import datetime
 import pwd
 import time
@@ -11,46 +12,76 @@ TRASH_PATH = ".trash"
 SCRIPT_NAME = "Trashify"
 
 
+def print_error(message: str):
+    print(f"{SCRIPT_NAME}: {message}", file=sys.stderr)
+
+
+def contains_trash(filepath: str) -> bool:
+    target = os.path.realpath(filepath)
+    return os.path.commonpath([target, os.path.realpath(TRASH_PATH)]) == target
+
+
 def move_to_trash(
     files: list[str],
     verbose: bool = False,
     recursive: bool = False,
     dir: bool = False,
     force: bool = False,
-):
-    if not os.path.exists(TRASH_PATH):
-        os.makedirs(TRASH_PATH)
-    for filepath in files:
-        if not os.path.exists(filepath):
-            if not force:
-                print(
-                    f"{SCRIPT_NAME}: cannot remove '{filepath}': No such file or directory"
-                )
-            continue
-        if os.path.isdir(filepath):
-            dir_files = os.listdir(filepath)
-            if not len(dir_files) and not dir and not recursive:
-                if not force:
-                    print(f"{SCRIPT_NAME}: cannot remove '{filepath}': Is a directory")
-                continue
+) -> bool:
+    success = True
+    os.makedirs(TRASH_PATH, exist_ok=True)
 
-        src = os.path.basename(filepath)
+    for filepath in files:
+        if not os.path.lexists(filepath):
+            if not force:
+                print_error(
+                    f"cannot remove '{filepath}': No such file or directory"
+                )
+                success = False
+            continue
+
+        if os.path.isdir(filepath) and not os.path.islink(filepath):
+            if contains_trash(filepath):
+                print_error(f"cannot remove '{filepath}': it contains the trash")
+                success = False
+                continue
+            if not recursive:
+                if not dir:
+                    print_error(f"cannot remove '{filepath}': Is a directory")
+                    success = False
+                    continue
+                if os.listdir(filepath):
+                    print_error(f"cannot remove '{filepath}': Directory not empty")
+                    success = False
+                    continue
+
+        src = filepath.rstrip(os.sep)
         timestamp = time.time()
-        dst = os.path.join(TRASH_PATH, f"{timestamp}-{src}")
-        shutil.move(src, dst)
+        dst = os.path.join(TRASH_PATH, f"{timestamp}-{os.path.basename(src)}")
+        try:
+            shutil.move(src, dst)
+        except OSError as error:
+            print_error(f"cannot remove '{filepath}': {error.strerror or error}")
+            success = False
+            continue
         if verbose:
             print(f"removed '{filepath}'")
 
+    return success
+
 
 def get_trash_content():
+    if not os.path.isdir(TRASH_PATH):
+        return {}
+
     trash_listdir = sorted(os.listdir(TRASH_PATH))
 
     trash_content = {}
 
     for content in trash_listdir:
         filepath = os.path.join(TRASH_PATH, content)
-        stats = os.stat(filepath)
-        is_dir = os.path.isdir(filepath)
+        stats = os.lstat(filepath)
+        is_dir = os.path.isdir(filepath) and not os.path.islink(filepath)
 
         trash_content[content] = {
             "id": None,
@@ -116,7 +147,7 @@ def clear_trash():
     pass
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(
         prog=SCRIPT_NAME,
         description=f"{SCRIPT_NAME} - A safe replacement for rm.",
@@ -165,10 +196,15 @@ if __name__ == "__main__":
     else:
         if not args.files:
             parser.error(f"{SCRIPT_NAME}: the following arguments are required: files")
-        move_to_trash(
+        success = move_to_trash(
             files=args.files,
             verbose=args.verbose,
             recursive=args.recursive,
             dir=args.dir,
             force=args.force,
         )
+        sys.exit(0 if success else 1)
+
+
+if __name__ == "__main__":
+    main()
